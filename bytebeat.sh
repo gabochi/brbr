@@ -57,7 +57,7 @@ t_file=$(mktemp /tmp/bytebeat_t.XXXXXX)
 echo 't' > "$expr_file"
 echo '0' > "$t_file"
 
-# --- Pipeline de audio: generador → aplay (se mata y recrea en cada cambio) ---
+# --- Pipeline de audio: generador | aplay (se mata y recrea en cada cambio) ---
 generator() {
     local t=0 expr buf v byte
     IFS= read -r t < "$t_file" 2>/dev/null || t=0
@@ -75,29 +75,8 @@ generator() {
     done
 }
 
-start_audio() {
-    audio_fifo=$(mktemp -u /tmp/bytebeat_fifo.XXXXXX)
-    mkfifo "$audio_fifo"
-    # buffer-size=128 = 16ms — mínimo delay perceptible
-    aplay -f U8 -r $RATE -c 1 --buffer-size=128 < "$audio_fifo" 2>/dev/null &
-    APLAY_PID=$!
-    generator > "$audio_fifo" 2>/dev/null &
-    GEN_PID=$!
-}
-
-stop_audio() {
-    [[ -z $GEN_PID && -z $APLAY_PID ]] && return
-    kill "$GEN_PID" 2>/dev/null; wait "$GEN_PID" 2>/dev/null
-    # aplay recibe EOF al cerrarse el FIFO; esperar hasta 1 s y forzar
-    local end=$(( SECONDS + 1 ))
-    while (( SECONDS < end )) && kill -0 "$APLAY_PID" 2>/dev/null; do :; done
-    kill "$APLAY_PID" 2>/dev/null; wait "$APLAY_PID" 2>/dev/null
-    rm -f "$audio_fifo"
-    APLAY_PID=''; GEN_PID=''
-}
-
 cleanup() {
-    stop_audio
+    [[ -n $AUDIO_PID ]] && kill "$AUDIO_PID" 2>/dev/null && wait "$AUDIO_PID" 2>/dev/null
     rm -f "$expr_file" "$t_file" "${expr_file}.tmp" "${t_file}.tmp"
     exit 0
 }
@@ -105,7 +84,9 @@ trap cleanup INT TERM EXIT
 
 command -v aplay >/dev/null || { echo "ERROR: aplay no encontrado" >&2; exit 1; }
 
-start_audio
+ultima=t
+generator | aplay -f U8 -r $RATE -c 1 --buffer-size=128 2>/dev/null &
+AUDIO_PID=$!
 
 echo "bytebeat RPN — ${RATE}Hz U8 mono" >&2
 echo "  numeros en hex (ff=255, a=10)" >&2
@@ -117,24 +98,23 @@ while IFS= read $read_opts -p '> ' line; do
         q|Q) break;;
         =|eval)
             IFS= read -r t < "$t_file"
-            IFS= read -r expr < "$expr_file"
-            printf 't=%#x  out=%#x (%d)\n' "$t" "$(( expr & 255 ))" "$(( expr & 255 ))" >&2
+            printf 't=%#x  out=%#x (%d)\n' "$t" "$(( ultima & 255 ))" "$(( ultima & 255 ))" >&2
             ;;
-        .|p) IFS= read -r expr < "$expr_file"; echo "$expr" >&2;;
+        .|p) echo "$ultima" >&2;;
         s|stack|f)
             IFS= read -r t < "$t_file"
-            IFS= read -r expr < "$expr_file"
-            echo "expr: $expr" >&2
+            echo "expr: $ultima" >&2
             printf 't = %#x (%d)\n' "$t" "$t" >&2
-            printf 'out= %#x (%d)\n' "$(( expr & 255 ))" "$(( expr & 255 ))" >&2
+            printf 'out= %#x (%d)\n' "$(( ultima & 255 ))" "$(( ultima & 255 ))" >&2
             ;;
         '' ) ;;
         *)
-            expr=$(rpn_compile "$line")
-            stop_audio
-            printf '%s\n' "$expr" > "${expr_file}.tmp" && mv "${expr_file}.tmp" "$expr_file"
-            start_audio
-            echo "=> $expr" >&2
+            ultima=$(rpn_compile "$line")
+            kill "$AUDIO_PID" 2>/dev/null; wait "$AUDIO_PID" 2>/dev/null
+            printf '%s\n' "$ultima" > "${expr_file}.tmp" && mv "${expr_file}.tmp" "$expr_file"
+            generator | aplay -f U8 -r $RATE -c 1 --buffer-size=128 2>/dev/null &
+            AUDIO_PID=$!
+            echo "=> $ultima" >&2
             ;;
     esac
 done

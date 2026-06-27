@@ -42,14 +42,14 @@ flowchart TB
     end
 
     subgraph "bytebeat.sh (PID $$)"
-        REPL["REPL<br/>(read -e / rlwrap)<br/>while read line"]
+        REPL["REPL<br/>(read -e / rlwrap)"]
         RPN["rpn_compile()<br/>RPN → bash arithmetic"]
-        MAIN["start_audio() / stop_audio()"]
+        MAIN["pipeline: generator | aplay"]
     end
 
-    subgraph "Procesos de audio"
-        GEN["generator()<br/>(subshell, PID $GEN_PID)<br/>lee expr_file,<br/>evalúa $(( expr )),<br/>escribe bytes al FIFO"]
-        AP["aplay<br/>(PID $APLAY_PID)<br/>-f U8 -r 8000 -c 1<br/>--buffer-size=128<br/>lee del FIFO → DAC"]
+    subgraph "Pipeline de audio"
+        GEN["generator()<br/>(subshell)<br/>lee expr_file,<br/>evalúa $(( expr )),<br/>escribe bytes a stdout"]
+        AP["aplay<br/>-f U8 -r 8000 -c 1<br/>--buffer-size=128<br/>lee stdin → DAC"]
     end
 
     subgraph "Archivos IPC (/tmp)"
@@ -57,24 +57,15 @@ flowchart TB
         T["t_file<br/>(contador t actual)"]
     end
 
-    subgraph "Tubería de audio"
-        FIFO["audio_fifo<br/>(FIFO / pipe nombrado)"]
-    end
-
     USER -->|"t 8 >> t 5 >> \| t * ff &"| REPL
     REPL -->|"cadena RPN"| RPN
     RPN -->|"expresión compilada<br/>((t>>8)\|(t>>5))*t&255"| MAIN
-    MAIN -->|"stop_audio() → kill"| GEN
-    MAIN -->|"stop_audio() → kill"| AP
-    MAIN -->|"start_audio() → fork"| GEN
-    MAIN -->|"start_audio() → fork"| AP
+    MAIN -->|"fork"| GEN
+    GEN -->|"pipe (stdout)"| AP
+    AP -->|"audio"| USER
     MAIN -->|"escribe a expr_file"| EXPR
     GEN -->|"lee expr_file"| EXPR
     GEN -->|"escribe t (c/ chunk)"| T
-    GEN -->|"bytes U8 (stdout)"| FIFO
-    FIFO -->|"bytes U8 (stdin)"| AP
-    AP -->|"audio"| USER
-    REPL -->|"lee expr_file"| EXPR
     REPL -->|"lee t_file"| T
 ```
 
@@ -85,9 +76,7 @@ sequenceDiagram
     participant U as Usuario
     participant R as REPL
     participant C as rpn_compile
-    participant S as stop_audio
     participant G as generator
-    participant F as FIFO
     participant A as aplay
     participant E as expr_file
     participant T as t_file
@@ -95,23 +84,33 @@ sequenceDiagram
     U->>R: "t ff &"
     R->>C: compilar
     C-->>R: (t&16#ff)
-    R->>S: matar pipeline viejo
-    S->>G: kill SIGTERM
-    S->>A: cierre FIFO → EOF
-    A-->>S: exit
-    S-->>R: OK
+    R->>R: guardar ultima=(t&16#ff)
+    R->>G: kill SIGTERM
+    Note over G: generator muere →<br/>pipe se cierra
+    A-->>A: EOF → exit
     R->>E: escribir (t&16#ff)
-    R->>R: start_audio()
-    R->>A: fork aplay --buffer-size=128
-    R->>G: fork generator()
-    G->>T: leer último t
-    G->>E: leer expresión
-    G->>G: evaluar chunk<br/>(512 muestras)
-    G->>T: escribir t nuevo
-    G->>F: escribir bytes al FIFO
-    F->>A: aplay reproduce
+    loop
+        R->>A: fork aplay --buffer-size=128
+        R->>G: fork generator()
+        G->>T: leer t_file
+        G->>E: leer expr_file
+        G->>G: evaluar chunk (512 muestras)
+        G->>T: escribir nuevo t
+        G->>A: bytes por pipe
+    end
     A->>U: audio nuevo
     R-->>U: "=> (t&16#ff)"
+
+    U->>R: "="
+    R->>T: leer t_file
+    R-->>U: "t=0x1a00  out=0x80 (128)"
+
+    U->>R: "."
+    R-->>U: "(t&16#ff)"
+
+    U->>R: "s"
+    R->>T: leer t_file
+    R-->>U: "expr: (t&16#ff)  t = 0x1a00  out= 0x80 (128)"
 ```
 
 ## Explicación
@@ -133,17 +132,16 @@ Operadores disponibles:
 
 ### Latencia
 
-El problema central era el buffer interno del FIFO (pipe con nombre):
-- El kernel de Linux usa **64 KB** como buffer de pipe por defecto
-- A 8000 muestras/segundo × 1 byte/muestra → **8 segundos** de audio acumulado
-- Al cambiar la expresión, el nuevo audio quedaba atrás del viejo en el buffer
+El pipeline `generator | aplay` usa un pipe de kernel con buffer de 64 KB.
+A 8000 Hz eso son ~8 segundos de audio acumulado. Si solo se actualizara la
+expresión sin reiniciar el pipeline, el audio nuevo tardaría ese tiempo en
+escucharse.
 
-**Solución**: matar el pipeline entero y recrearlo en cada cambio:
-1. `stop_audio()` mata el generador → se cierra el write end del FIFO
-2. aplay recibe EOF y termina (~16 ms, un `--buffer-size=128`)
-3. Se escribe la nueva expresión a `expr_file`
-4. `start_audio()` crea un FIFO nuevo y lanza generador + aplay frescos
-5. El generador lee el último `t` de `t_file` para continuar la cuenta
+**Solución**: matar y recrear el pipeline entero en cada cambio:
+1. `kill "$AUDIO_PID"` → muere aplay → se cierra el pipe → generator recibe SIGPIPE
+2. Se escribe la nueva expresión a `expr_file`
+3. Se lanza `generator | aplay &` nuevo
+4. El generador lee el último `t` de `t_file` para continuar la cuenta
 
 Resultado: ~30 ms de silencio, imperceptible para el oído.
 
@@ -157,14 +155,15 @@ Resultado: ~30 ms de silencio, imperceptible para el oído.
 
 ### Variables y archivos
 
-| Archivo | Propósito |
-|---------|-----------|
-| `expr_file` | Expresión compilada (lecta por generador y REPL) |
-| `t_file`    | Contador `t` actualizado cada chunk |
-| `audio_fifo`| FIFO por donde fluyen los bytes de audio |
+| Archivo / Var | Propósito |
+|--------------|-----------|
+| `expr_file`  | Expresión compilada (lecta por generador cada chunk) |
+| `t_file`     | Contador `t` actualizado cada chunk |
+| `ultima`     | Última expresión compilada (variable local del REPL) |
 
 Las escrituras a `expr_file` y `t_file` usan escritura a `.tmp` + `mv` para
-garantizar atomicidad.
+garantizar atomicidad. El REPL usa la variable `ultima` para `=`, `.`, `s` sin
+necesidad de leer `expr_file`.
 
 ## Ejemplos
 
